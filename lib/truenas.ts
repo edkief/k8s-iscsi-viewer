@@ -65,22 +65,71 @@ function basename(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
 }
 
+function parentOf(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+// The dataset parents democratic-csi provisions into (its zfs.datasetParentName
+// values), from TRUENAS_DATASET_PARENTS, comma-separated, e.g.
+// "pool01/k8s-iscsi,ssd01/k8s-iscsi". Empty when unset.
+//
+// This matters because a pvc-<uuid> name is NOT unique across the NAS:
+// replication tasks copy each zvol to a backup pool under the same name
+// (e.g. pool02/k8s-backups-pool01/pvc-<uuid>). Without knowing which parent holds
+// the live volume, a bare-name volumeHandle can't be told apart from its backup.
+export function datasetParents(): string[] {
+  return (process.env.TRUENAS_DATASET_PARENTS ?? "")
+    .split(",")
+    .map((s) => s.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
+
 // The volumeHandle format depends on the democratic-csi config: some deployments
 // use the full "zvol/<pool>/<parent>/<name>" path, others just the bare dataset
-// name ("pvc-<uuid>"). Build a resolver over a dataset map that tries the full
-// path first, then falls back to matching the handle's trailing name against
-// each dataset id's basename. pvc-<uuid> names are globally unique, so the
-// basename match is unambiguous in practice.
+// name ("pvc-<uuid>"). The resolver tries the full path first, then falls back to
+// matching the handle's trailing name against each dataset id's basename.
+//
+// The basename fallback is restricted to datasets directly under the configured
+// TRUENAS_DATASET_PARENTS when set. If several datasets still share the name
+// (no parents configured, so the live zvol and its backup copy both match), it
+// resolves to nothing rather than guessing. Showing a backup's stats is
+// misleading, and deleting one leaves the real zvol and its snapshots in place.
 export type ZvolResolver = (volumeHandle?: string) => ZvolUsage | undefined;
 
-export function zvolResolver(map: ZvolMap): ZvolResolver {
-  const byName = new Map<string, ZvolUsage>();
-  for (const [id, usage] of map) byName.set(basename(id), usage);
-  return (volumeHandle) => {
+export interface ZvolResolverWithDiag extends ZvolResolver {
+  // every dataset id the handle's name matched, for ambiguity diagnostics
+  candidates: (volumeHandle?: string) => string[];
+}
+
+export function zvolResolver(
+  map: ZvolMap,
+  parents: string[] = datasetParents(),
+): ZvolResolverWithDiag {
+  const allowed = parents.length ? new Set(parents) : undefined;
+  const byName = new Map<string, ZvolUsage[]>();
+  for (const [id, usage] of map) {
+    if (allowed && !allowed.has(parentOf(id))) continue;
+    const list = byName.get(basename(id)) ?? [];
+    list.push(usage);
+    byName.set(basename(id), list);
+  }
+  const candidates = (volumeHandle?: string): string[] => {
+    const key = zvolKey(volumeHandle);
+    if (key === undefined) return [];
+    if (map.has(key)) return [key];
+    return (byName.get(basename(key)) ?? []).map((u) => u.datasetId ?? "?");
+  };
+  const resolve = ((volumeHandle?: string) => {
     const key = zvolKey(volumeHandle);
     if (key === undefined) return undefined;
-    return map.get(key) ?? byName.get(basename(key));
-  };
+    const exact = map.get(key);
+    if (exact) return exact;
+    const matches = byName.get(basename(key)) ?? [];
+    return matches.length === 1 ? matches[0] : undefined;
+  }) as ZvolResolverWithDiag;
+  resolve.candidates = candidates;
+  return resolve;
 }
 
 // Deep link into the TrueNAS web UI for a dataset. The pool.dataset id is the

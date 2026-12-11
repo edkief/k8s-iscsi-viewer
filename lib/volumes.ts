@@ -8,6 +8,7 @@ import type {
 import { listAll } from "./k8s";
 import { fetchPvcUsage, type PvcUsage, type UsageMap } from "./prometheus";
 import {
+  datasetParents,
   datasetUiUrl,
   deleteDataset,
   fetchZvolUsage,
@@ -153,7 +154,8 @@ async function computeVolumes(): Promise<VolumesResponse> {
   }
   // Resolve a PV's volumeHandle to its TrueNAS zvol once, tolerating both the
   // full-path and bare-name handle formats democratic-csi can emit.
-  const resolveZvol: ZvolResolver = zvol ? zvolResolver(zvol) : () => undefined;
+  const resolver = zvol ? zvolResolver(zvol) : undefined;
+  const resolveZvol: ZvolResolver = resolver ?? (() => undefined);
   // Lookup maps.
   const pvByName = new Map<string, V1PersistentVolume>();
   for (const pv of snap.pvs) if (pv.metadata?.name) pvByName.set(pv.metadata.name, pv);
@@ -216,11 +218,25 @@ async function computeVolumes(): Promise<VolumesResponse> {
   // How many zvols actually mapped onto a volume on this page. Zero matches with
   // a healthy query almost always means the volumeHandle → dataset id mapping is
   // off (e.g. a different pool/parent path), which is otherwise invisible.
+  // A handle whose name matches several datasets resolves to nothing; count
+  // those so the cause (the live zvol and its backup copy both match) is visible
+  // instead of the rows just showing no TrueNAS detail.
   let matched = 0;
-  if (zvol) {
+  const ambiguous: string[] = [];
+  if (resolver) {
     for (const r of rows) {
-      if (r.volumeHandle && resolveZvol(r.volumeHandle)) matched++;
+      if (!r.volumeHandle) continue;
+      if (resolveZvol(r.volumeHandle)) matched++;
+      else if (resolver.candidates(r.volumeHandle).length > 1) ambiguous.push(r.volumeHandle);
     }
+  }
+  if (ambiguous.length > 0) {
+    const sample = resolver!.candidates(ambiguous[0]);
+    warnings.push(
+      `${ambiguous.length} volume(s) match more than one TrueNAS dataset (e.g. ${sample.join(
+        ", ",
+      )}) — set TRUENAS_DATASET_PARENTS to the democratic-csi dataset parent(s) so backups are ignored.`,
+    );
   }
 
   const status = getTruenasStatus();
@@ -230,7 +246,16 @@ async function computeVolumes(): Promise<VolumesResponse> {
   // connection (that's where the zvol lives) and a resolvable dataset; pending
   // rows show the in-flight marker instead of an actionable button.
   const mode = deleteMode();
-  const canDelete = mode !== "off" && status.configured && status.ok;
+  // Deletion also requires TRUENAS_DATASET_PARENTS. Without it, once the live
+  // zvol is gone the volume's name only matches its backup copy, and that copy
+  // would then look like a valid delete target.
+  const parentsSet = datasetParents().length > 0;
+  const canDelete = mode !== "off" && status.configured && status.ok && parentsSet;
+  if (mode !== "off" && !parentsSet) {
+    warnings.push(
+      "Delete is disabled: set TRUENAS_DATASET_PARENTS to the democratic-csi dataset parent(s) to enable it.",
+    );
+  }
   for (const r of rows) {
     r.pendingDeletion = r.pvName ? isPendingDeletion(r.pvName) : false;
     r.deletable =
@@ -512,10 +537,35 @@ export async function deleteVolume(pvName: string): Promise<{ datasetId: string 
     );
   }
 
-  const resolve: ZvolResolver = zvol ? zvolResolver(zvol) : () => undefined;
-  const z = resolve(pv.spec?.csi?.volumeHandle);
+  // Only ever destroy a dataset directly under a configured democratic-csi
+  // parent. This is a hard guard, not just a resolver preference: a backup copy
+  // on the replication target shares the pvc-<uuid> name.
+  const parents = datasetParents();
+  if (parents.length === 0) {
+    throw new DeleteError(
+      "TRUENAS_DATASET_PARENTS is not set — refusing to guess which dataset is the live volume",
+      409,
+    );
+  }
+  if (!zvol) throw new DeleteError("TrueNAS is unreachable", 503);
+  const resolve = zvolResolver(zvol, parents);
+  const handle = pv.spec?.csi?.volumeHandle;
+  const z = resolve(handle);
   if (!z?.datasetId) {
-    throw new DeleteError("No matching TrueNAS dataset found for this volume", 404);
+    const c = resolve.candidates(handle);
+    throw new DeleteError(
+      c.length > 1
+        ? `Volume matches several datasets (${c.join(", ")}) — refusing to delete`
+        : "No matching TrueNAS dataset found for this volume under TRUENAS_DATASET_PARENTS",
+      404,
+    );
+  }
+  const parent = z.datasetId.slice(0, z.datasetId.lastIndexOf("/"));
+  if (!parents.includes(parent)) {
+    throw new DeleteError(
+      `Dataset ${z.datasetId} is outside TRUENAS_DATASET_PARENTS — refusing to delete`,
+      409,
+    );
   }
 
   await deleteDataset(z.datasetId);

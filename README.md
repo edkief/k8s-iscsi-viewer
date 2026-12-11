@@ -156,3 +156,11 @@ to any volume not attached or in use. A volume that is attached to a node or
 consumed by a pod is never deletable. The UI requires typing the volume name to
 confirm, and the server re-checks eligibility against fresh cluster state before
 acting. The **secondary backup pool is never touched** — delete those manually.
+
+Delete also requires `TRUENAS_DATASET_PARENTS`: the `datasetParentName` of each
+democratic-csi driver, comma-separated (e.g. `pool01/k8s-iscsi,ssd01/k8s-iscsi`).
+With bare `pvc-<uuid>` volumeHandles, a replication task's copy of a zvol on the
+backup pool has the same name as the live zvol. Only datasets directly under
+these parents are matched or deleted. When the variable is unset, the action is
+disabled, and a volume whose name matches several datasets shows no TrueNAS
+detail rather than a backup copy's stats.

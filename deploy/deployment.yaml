@@ -51,6 +51,11 @@ spec:
             # zvol stats cache TTL (seconds). Default 300.
             - name: TRUENAS_CACHE_TTL_SECONDS
               value: "300"
+            # democratic-csi dataset parent(s), comma-separated. Keeps replicated
+            # backup copies (same pvc-<uuid> name) from being matched or deleted.
+            # Required for ENABLE_DELETE.
+            # - name: TRUENAS_DATASET_PARENTS
+            #   value: "pool01/k8s-iscsi,ssd01/k8s-iscsi"
             # Set to "true" only if the NAS uses a self-signed TLS cert.
             # - name: TRUENAS_INSECURE_TLS
             #   value: "true"
